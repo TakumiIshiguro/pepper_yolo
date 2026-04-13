@@ -1,0 +1,220 @@
+"""ROS 2 training node for Pepper-YOLO."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List, Optional
+
+import rclpy
+import torch
+from rclpy.parameter import Parameter
+from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
+
+from .dataset import YoloKeypointDataset, yolo_keypoint_collate_fn
+from .loss import PepperYoloLoss
+from .node import PepperYoloNodeBase, ensure_default_params_file, run_node
+
+DEFAULT_TENSORBOARD_LOG_DIR = (
+    Path(__file__).resolve().parents[1] / 'runs' / 'pepper_yolo'
+)
+
+
+class PepperYoloTrainNode(PepperYoloNodeBase):
+    """Prepare Pepper-YOLO for training workflows."""
+
+    def __init__(self) -> None:
+        super().__init__('pepper_yolo_train_node')
+        self.declare_parameter('dataset_root', Parameter.Type.STRING)
+        self.declare_parameter('images_subdir', Parameter.Type.STRING)
+        self.declare_parameter('labels_subdir', Parameter.Type.STRING)
+        self.declare_parameter('learning_rate', Parameter.Type.DOUBLE)
+        self.declare_parameter('checkpoint_path', Parameter.Type.STRING)
+        self.declare_parameter('batch_size', Parameter.Type.INTEGER)
+        self.declare_parameter('max_epochs', Parameter.Type.INTEGER)
+        self.declare_parameter('tensorboard_log_dir', Parameter.Type.STRING)
+
+        dataset_root = self.require_string_parameter('dataset_root')
+        images_subdir = self.require_string_parameter('images_subdir')
+        labels_subdir = self.require_string_parameter('labels_subdir')
+        learning_rate = self.require_double_parameter('learning_rate')
+        batch_size = self.require_integer_parameter('batch_size')
+        max_epochs = self.require_integer_parameter('max_epochs')
+        tensorboard_log_dir = self.require_string_parameter('tensorboard_log_dir')
+
+        self.optimizer = torch.optim.Adam(
+            self.model.parameters(),
+            lr=float(learning_rate),
+        )
+        self.loss_fn = PepperYoloLoss(
+            num_classes=self.model.head.cls_heads[0].out_channels,
+            num_keypoints=self.model.head.kpt_heads[0].out_channels // 3,
+        ).to(self.device)
+        self.model.train()
+        self.load_weights(required=False)
+        self.dataset_root = dataset_root
+
+        self.checkpoint_path = self.require_string_parameter('checkpoint_path')
+        self.global_epoch = 0
+        self.global_step = 0
+        self.tensorboard_log_dir = self.resolve_tensorboard_log_dir(
+            tensorboard_log_dir
+        )
+        self.writer = self.create_tensorboard_writer(log_dir=self.tensorboard_log_dir)
+        dataset = YoloKeypointDataset(
+            dataset_root=dataset_root,
+            images_subdir=images_subdir,
+            labels_subdir=labels_subdir,
+        )
+        self.train_loader = DataLoader(
+            dataset,
+            batch_size=int(batch_size),
+            shuffle=True,
+            num_workers=0,
+            collate_fn=yolo_keypoint_collate_fn,
+        )
+
+        self.get_logger().info(
+            'Pepper-YOLO train node ready. '
+            f'learning_rate={learning_rate}, input_size={self.input_size}.'
+        )
+        if self.writer is not None:
+            self.get_logger().info(
+                f'TensorBoard logging enabled at {self.tensorboard_log_dir}.'
+            )
+
+        self.run_dataset_train_epochs(int(max_epochs))
+        self.get_logger().info('Startup training finished.')
+
+    def create_tensorboard_writer(
+        self,
+        log_dir: Path,
+    ) -> Optional[object]:
+        """Create a TensorBoard writer when available."""
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+        except ImportError:
+            self.get_logger().warning(
+                'TensorBoard is not installed, so scalar logging is disabled.'
+            )
+            return None
+
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return SummaryWriter(log_dir=str(log_dir))
+
+    def resolve_tensorboard_log_dir(self, log_dir: str) -> Path:
+        """Resolve TensorBoard logs to a stable package-local directory."""
+        if log_dir == '':
+            return DEFAULT_TENSORBOARD_LOG_DIR
+
+        candidate = Path(log_dir).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path(__file__).resolve().parents[1] / candidate
+        return candidate
+
+    def log_scalar(self, tag: str, value: float) -> None:
+        """Log a scalar to TensorBoard when available."""
+        if self.writer is not None:
+            self.writer.add_scalar(tag, value, self.global_step)
+
+    def run_dataset_train_epochs(self, max_epochs: int) -> None:
+        """Run training for the requested number of epochs."""
+        for epoch_index in range(1, max_epochs + 1):
+            self.global_epoch = epoch_index
+            progress_bar = tqdm(
+                self.train_loader,
+                total=len(self.train_loader),
+                desc=f'Pepper-YOLO epoch {epoch_index}/{max_epochs}',
+            )
+            epoch_metrics = {
+                'loss': 0.0,
+                'box_loss': 0.0,
+                'class_loss': 0.0,
+                'keypoint_loss': 0.0,
+                'visibility_loss': 0.0,
+            }
+
+            for images, targets in progress_bar:
+                images = images.to(self.device)
+                outputs = self.model(images)
+                loss, metrics = self.loss_fn(outputs['predictions'], targets)
+
+                self.optimizer.zero_grad()
+                loss.backward()
+                self.optimizer.step()
+                self.global_step += 1
+                self.log_step_metrics(metrics)
+                progress_bar.set_postfix(
+                    loss=f'{loss.item():.4f}',
+                    box=f'{metrics["box_loss"]:.4f}',
+                    cls=f'{metrics["class_loss"]:.4f}',
+                    kpt=f'{metrics["keypoint_loss"]:.4f}',
+                    vis=f'{metrics["visibility_loss"]:.4f}',
+                )
+
+                for name in epoch_metrics:
+                    epoch_metrics[name] += metrics[name]
+
+            progress_bar.close()
+            averaged_metrics = {
+                name: value / len(self.train_loader)
+                for name, value in epoch_metrics.items()
+            }
+            self.log_epoch_metrics(averaged_metrics)
+            self.get_logger().info(
+                f'Epoch {epoch_index}/{max_epochs} finished. '
+                f'loss={averaged_metrics["loss"]:.6f}, '
+                f'box={averaged_metrics["box_loss"]:.6f}, '
+                f'cls={averaged_metrics["class_loss"]:.6f}, '
+                f'kpt={averaged_metrics["keypoint_loss"]:.6f}, '
+                f'vis={averaged_metrics["visibility_loss"]:.6f}'
+            )
+
+        self.save_checkpoint()
+
+    def log_step_metrics(self, metrics) -> None:
+        """Log the current training metrics to TensorBoard."""
+        for name, value in metrics.items():
+            self.log_scalar(f'train/{name}', float(value))
+
+    def log_epoch_metrics(self, metrics) -> None:
+        """Log averaged epoch metrics to TensorBoard."""
+        if self.writer is None:
+            return
+        for name, value in metrics.items():
+            self.writer.add_scalar(f'epoch/{name}', float(value), self.global_epoch)
+
+    def save_checkpoint(self) -> None:
+        """Save the current model state when a path is configured."""
+        if not self.checkpoint_path:
+            return
+
+        checkpoint_path = Path(self.checkpoint_path)
+        try:
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({'state_dict': self.model.state_dict()}, checkpoint_path)
+        except PermissionError as exc:
+            raise PermissionError(
+                f'Cannot write checkpoint to "{checkpoint_path}". '
+                'Set checkpoint_path to a writable location in config/param.yaml.'
+            ) from exc
+        self.get_logger().info(f'Saved checkpoint to {checkpoint_path}.')
+
+    def destroy_node(self) -> bool:
+        """Flush logging resources before shutting down."""
+        if self.writer is not None:
+            self.writer.flush()
+            self.writer.close()
+        return super().destroy_node()
+
+
+def main(args: List[str] | None = None) -> None:
+    """Run the Pepper-YOLO training node."""
+    runtime_args = ensure_default_params_file(args)
+    rclpy.init(args=runtime_args)
+    node = PepperYoloTrainNode()
+    try:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
