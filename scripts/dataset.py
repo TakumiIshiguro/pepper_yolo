@@ -1,4 +1,4 @@
-"""Dataset utilities tailored to the current pepper dataset."""
+"""Dataset utilities for Pepper-YOLO image and label loading."""
 
 from __future__ import annotations
 
@@ -64,9 +64,9 @@ class YoloKeypointDataset(Dataset):
             raise ValueError(f'Failed to read image: {image_path}')
 
         height, width = image.shape[:2]
-        if (width, height) != (640, 480):
+        if width <= 0 or height <= 0:
             raise ValueError(
-                f'Expected 640x480 images in the current dataset: {image_path}'
+                f'Image has an invalid size ({width}x{height}): {image_path}'
             )
 
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)

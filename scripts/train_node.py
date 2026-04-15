@@ -28,19 +28,31 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
         self.declare_parameter('dataset_root', Parameter.Type.STRING)
         self.declare_parameter('images_subdir', Parameter.Type.STRING)
         self.declare_parameter('labels_subdir', Parameter.Type.STRING)
+        self.declare_parameter('test_images_subdir', Parameter.Type.STRING)
+        self.declare_parameter('test_labels_subdir', Parameter.Type.STRING)
         self.declare_parameter('learning_rate', Parameter.Type.DOUBLE)
         self.declare_parameter('checkpoint_path', Parameter.Type.STRING)
         self.declare_parameter('batch_size', Parameter.Type.INTEGER)
         self.declare_parameter('max_epochs', Parameter.Type.INTEGER)
         self.declare_parameter('tensorboard_log_dir', Parameter.Type.STRING)
+        self.declare_parameter('log_step_metrics', Parameter.Type.BOOL)
+        self.declare_parameter('log_detailed_epoch_metrics', Parameter.Type.BOOL)
 
         dataset_root = self.require_string_parameter('dataset_root')
         images_subdir = self.require_string_parameter('images_subdir')
         labels_subdir = self.require_string_parameter('labels_subdir')
+        test_images_subdir = self.require_string_parameter('test_images_subdir')
+        test_labels_subdir = self.require_string_parameter('test_labels_subdir')
         learning_rate = self.require_double_parameter('learning_rate')
         batch_size = self.require_integer_parameter('batch_size')
         max_epochs = self.require_integer_parameter('max_epochs')
         tensorboard_log_dir = self.require_string_parameter('tensorboard_log_dir')
+        self.log_step_metrics_enabled = self.require_bool_parameter(
+            'log_step_metrics'
+        )
+        self.log_detailed_epoch_metrics = self.require_bool_parameter(
+            'log_detailed_epoch_metrics'
+        )
 
         self.optimizer = torch.optim.Adam(
             self.model.parameters(),
@@ -73,10 +85,23 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
             num_workers=0,
             collate_fn=yolo_keypoint_collate_fn,
         )
+        test_dataset = YoloKeypointDataset(
+            dataset_root=dataset_root,
+            images_subdir=test_images_subdir,
+            labels_subdir=test_labels_subdir,
+        )
+        self.test_loader = DataLoader(
+            test_dataset,
+            batch_size=int(batch_size),
+            shuffle=False,
+            num_workers=0,
+            collate_fn=yolo_keypoint_collate_fn,
+        )
 
         self.get_logger().info(
             'Pepper-YOLO train node ready. '
-            f'learning_rate={learning_rate}, input_size={self.input_size}.'
+            f'learning_rate={learning_rate}, input_size={self.input_size}, '
+            f'train_samples={len(dataset)}, test_samples={len(test_dataset)}.'
         )
         if self.writer is not None:
             self.get_logger().info(
@@ -160,29 +185,79 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
                 name: value / len(self.train_loader)
                 for name, value in epoch_metrics.items()
             }
-            self.log_epoch_metrics(averaged_metrics)
+            test_metrics = self.evaluate_dataset()
+            self.log_epoch_metrics('train', averaged_metrics)
+            self.log_epoch_metrics('test', test_metrics)
             self.get_logger().info(
                 f'Epoch {epoch_index}/{max_epochs} finished. '
-                f'loss={averaged_metrics["loss"]:.6f}, '
-                f'box={averaged_metrics["box_loss"]:.6f}, '
-                f'cls={averaged_metrics["class_loss"]:.6f}, '
-                f'kpt={averaged_metrics["keypoint_loss"]:.6f}, '
-                f'vis={averaged_metrics["visibility_loss"]:.6f}'
+                f'train_loss={averaged_metrics["loss"]:.6f}, '
+                f'train_box={averaged_metrics["box_loss"]:.6f}, '
+                f'train_cls={averaged_metrics["class_loss"]:.6f}, '
+                f'train_kpt={averaged_metrics["keypoint_loss"]:.6f}, '
+                f'train_vis={averaged_metrics["visibility_loss"]:.6f}, '
+                f'test_loss={test_metrics["loss"]:.6f}, '
+                f'test_box={test_metrics["box_loss"]:.6f}, '
+                f'test_cls={test_metrics["class_loss"]:.6f}, '
+                f'test_kpt={test_metrics["keypoint_loss"]:.6f}, '
+                f'test_vis={test_metrics["visibility_loss"]:.6f}'
             )
 
         self.save_checkpoint()
 
     def log_step_metrics(self, metrics) -> None:
         """Log the current training metrics to TensorBoard."""
+        if not self.log_step_metrics_enabled:
+            return
         for name, value in metrics.items():
-            self.log_scalar(f'train/{name}', float(value))
+            self.log_scalar(f'step/train/{name}', float(value))
 
-    def log_epoch_metrics(self, metrics) -> None:
+    def evaluate_dataset(self):
+        """Run one evaluation pass on the held-out test dataset."""
+        self.model.eval()
+        totals = {
+            'loss': 0.0,
+            'box_loss': 0.0,
+            'class_loss': 0.0,
+            'keypoint_loss': 0.0,
+            'visibility_loss': 0.0,
+        }
+
+        with torch.inference_mode():
+            for images, targets in self.test_loader:
+                images = images.to(self.device)
+                outputs = self.model(images)
+                _, metrics = self.loss_fn(outputs['predictions'], targets)
+                for name in totals:
+                    totals[name] += metrics[name]
+
+        self.model.train()
+        return {
+            name: value / len(self.test_loader)
+            for name, value in totals.items()
+        }
+
+    def log_epoch_metrics(self, split: str, metrics) -> None:
         """Log averaged epoch metrics to TensorBoard."""
         if self.writer is None:
             return
+
+        self.writer.add_scalar(
+            f'epoch/{split}/loss',
+            float(metrics['loss']),
+            self.global_epoch,
+        )
+
+        if not self.log_detailed_epoch_metrics:
+            return
+
         for name, value in metrics.items():
-            self.writer.add_scalar(f'epoch/{name}', float(value), self.global_epoch)
+            if name == 'loss':
+                continue
+            self.writer.add_scalar(
+                f'epoch/{split}/{name}',
+                float(value),
+                self.global_epoch,
+            )
 
     def save_checkpoint(self) -> None:
         """Save the current model state when a path is configured."""

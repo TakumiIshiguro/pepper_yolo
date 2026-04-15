@@ -1,15 +1,19 @@
 pepper_yolo_train_node:
   ros__parameters:
     dataset_root: /home/takumi/pepper_dataset
-    images_subdir: img/train
-    labels_subdir: label/train
+    images_subdir: images/train
+    labels_subdir: labels/train
+    test_images_subdir: images/val
+    test_labels_subdir: labels/val
     weights_path: ''
     # weights_path: /home/takumi/ros2_ws/src/pepper_yolo/checkpoints/model.pt
     checkpoint_path: /home/takumi/ros2_ws/src/pepper_yolo/model/model.pt
     learning_rate: 0.001
-    batch_size: 2
-    max_epochs: 100
+    batch_size: 8
+    max_epochs: 50
     tensorboard_log_dir: /home/takumi/ros2_ws/src/pepper_yolo/runs/
+    log_step_metrics: false
+    log_detailed_epoch_metrics: false
 
 pepper_yolo_test_node:
   ros__parameters:
