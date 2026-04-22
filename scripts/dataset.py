@@ -6,11 +6,15 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import cv2
-import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-MODEL_INPUT_SIZE = 640
+from .preprocess import (
+    PepperPreprocessConfig,
+    preprocess_rgb_image,
+    rgb_image_to_tensor,
+)
+
 MODEL_NUM_KEYPOINTS = 3
 
 
@@ -27,6 +31,7 @@ class YoloKeypointDataset(Dataset):
         self.images_dir = self.dataset_root / images_subdir
         self.labels_dir = self.dataset_root / labels_subdir
         self.num_keypoints = MODEL_NUM_KEYPOINTS
+        self.preprocess_config = PepperPreprocessConfig()
         self.samples = self._discover_samples()
 
     def _discover_samples(self) -> List[Tuple[Path, Path]]:
@@ -69,16 +74,15 @@ class YoloKeypointDataset(Dataset):
                 f'Image has an invalid size ({width}x{height}): {image_path}'
             )
 
-        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        image = cv2.resize(
-            image,
-            (MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        image_array = image.astype(np.float32) / 255.0
-        image_tensor = torch.from_numpy(image_array).permute(2, 0, 1)
-
         classes, boxes, keypoints = self._load_label(label_path)
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        image, boxes, keypoints = preprocess_rgb_image(
+            image,
+            self.preprocess_config,
+            boxes=boxes,
+            keypoints=keypoints,
+        )
+        image_tensor = rgb_image_to_tensor(image)
         target = {
             'classes': classes,
             'boxes': boxes,

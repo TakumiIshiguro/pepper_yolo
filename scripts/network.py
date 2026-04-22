@@ -42,6 +42,22 @@ class ConvBNAct(nn.Module):
         return self.act(self.norm(self.conv(x)))
 
 
+class StemBlock(nn.Module):
+    """Two-stage stem that downsamples to the P1 resolution used in the paper."""
+
+    def __init__(self, in_channels: int = 3, out_channels: int = 64) -> None:
+        super().__init__()
+        hidden = max(out_channels // 2, 1)
+        self.block = nn.Sequential(
+            ConvBNAct(in_channels, hidden, kernel_size=3, stride=2),
+            ConvBNAct(hidden, out_channels, kernel_size=3, stride=2),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        """Project the image to the 1/4-resolution P1 stage."""
+        return self.block(x)
+
+
 class Bottleneck(nn.Module):
     """Simple bottleneck block used inside C2f-like modules."""
 
@@ -204,26 +220,26 @@ class RevDualPyramidBackbone(nn.Module):
 
     def __init__(self) -> None:
         super().__init__()
-        self.left_stem = ConvBNAct(3, 64, kernel_size=4, stride=4, padding=0)
+        self.left_stem = StemBlock(3, 64)
         self.left_p1 = C2f(64)
-        self.left_p2_down = ConvBNAct(64, 128, kernel_size=2, stride=2, padding=0)
+        self.left_p2_down = ConvBNAct(64, 128, kernel_size=3, stride=2)
         self.left_p2 = C2f(128)
-        self.left_p3_down = ConvBNAct(128, 256, kernel_size=2, stride=2, padding=0)
+        self.left_p3_down = ConvBNAct(128, 256, kernel_size=3, stride=2)
         self.left_p3 = C2f(256)
-        self.left_p4_down = ConvBNAct(256, 512, kernel_size=2, stride=2, padding=0)
+        self.left_p4_down = ConvBNAct(256, 512, kernel_size=3, stride=2)
         self.left_p4 = C2f(512)
 
-        self.right_stem = ConvBNAct(3, 64, kernel_size=4, stride=4, padding=0)
-        self.right_downsample = ConvBNAct(64, 64, kernel_size=2, stride=2, padding=0)
+        self.right_stem = StemBlock(3, 64)
+        self.right_downsample = ConvBNAct(64, 64, kernel_size=3, stride=2)
         self.right_p2_fuse = FusionBlock(64, 64)
         self.right_p2 = C2f(64)
-        self.right_p3_down = ConvBNAct(64, 128, kernel_size=2, stride=2, padding=0)
+        self.right_p3_down = ConvBNAct(64, 128, kernel_size=3, stride=2)
         self.right_p3_fuse = FusionBlock(128, 128)
         self.right_p3 = C2f(128)
-        self.right_p4_down = ConvBNAct(128, 256, kernel_size=2, stride=2, padding=0)
+        self.right_p4_down = ConvBNAct(128, 256, kernel_size=3, stride=2)
         self.right_p4_fuse = FusionBlock(256, 256)
         self.right_p4 = C2f(256)
-        self.right_p5_down = ConvBNAct(256, 512, kernel_size=2, stride=2, padding=0)
+        self.right_p5_down = ConvBNAct(256, 512, kernel_size=3, stride=2)
         self.right_p5_fuse = FusionBlock(512, 512)
         self.right_p5 = C2f(512)
 
@@ -256,47 +272,59 @@ class RevDualPyramidBackbone(nn.Module):
 
 
 class PoseDetectionHead(nn.Module):
-    """Three-scale object and keypoint prediction head."""
+    """YOLOv8-Pose-like decoupled head for detection and keypoints."""
 
-    def __init__(self, channels: List[int], num_classes: int, num_keypoints: int):
+    def __init__(
+        self,
+        channels: List[int],
+        num_classes: int,
+        num_keypoints: int,
+        reg_max: int = 16,
+    ) -> None:
         super().__init__()
-        self.stems = nn.ModuleList(
-            ConvBNAct(channel, channel, kernel_size=3) for channel in channels
+        self.reg_max = reg_max
+        self.num_classes = num_classes
+        self.num_keypoints = num_keypoints
+        self.box_branches = nn.ModuleList(
+            self._make_branch(channel, 4 * reg_max) for channel in channels
         )
-        self.box_heads = nn.ModuleList(
-            nn.Conv2d(channel, 4, kernel_size=1) for channel in channels
+        self.cls_branches = nn.ModuleList(
+            self._make_branch(channel, num_classes) for channel in channels
         )
-        self.cls_heads = nn.ModuleList(
-            nn.Conv2d(channel, num_classes, kernel_size=1) for channel in channels
+        self.kpt_branches = nn.ModuleList(
+            self._make_branch(channel, num_keypoints * 3) for channel in channels
         )
-        self.kpt_heads = nn.ModuleList(
-            nn.Conv2d(channel, num_keypoints * 3, kernel_size=1)
-            for channel in channels
+
+    def _make_branch(self, in_channels: int, out_channels: int) -> nn.Sequential:
+        """Build a compact decoupled prediction branch."""
+        hidden = max(min(in_channels, 256), 64)
+        return nn.Sequential(
+            ConvBNAct(in_channels, hidden, kernel_size=3),
+            ConvBNAct(hidden, hidden, kernel_size=3),
+            nn.Conv2d(hidden, out_channels, kernel_size=1),
         )
 
     def forward(self, features: List[Tensor]) -> List[Dict[str, Tensor]]:
-        """Predict boxes, classes, and keypoints on each scale."""
+        """Predict box distributions, class logits, and keypoints on each scale."""
         outputs = []
-        for feature, stem, box_head, cls_head, kpt_head in zip(
+        for feature, box_branch, cls_branch, kpt_branch in zip(
             features,
-            self.stems,
-            self.box_heads,
-            self.cls_heads,
-            self.kpt_heads,
+            self.box_branches,
+            self.cls_branches,
+            self.kpt_branches,
         ):
-            stemmed = stem(feature)
             outputs.append(
                 {
-                    'box': box_head(stemmed),
-                    'class': cls_head(stemmed),
-                    'keypoints': kpt_head(stemmed),
+                    'box': box_branch(feature),
+                    'class': cls_branch(feature),
+                    'keypoints': kpt_branch(feature),
                 }
             )
         return outputs
 
 
 class PepperYOLO(nn.Module):
-    """Pepper-YOLO approximation based on the published architecture."""
+    """Pepper-YOLO approximation organized to mirror Figure 4/5 of the paper."""
 
     def __init__(self, num_classes: int = 1, num_keypoints: int = 3) -> None:
         super().__init__()

@@ -13,7 +13,7 @@ from tqdm.auto import tqdm
 
 from .dataset import YoloKeypointDataset, yolo_keypoint_collate_fn
 from .loss import PepperYoloLoss
-from .node import PepperYoloNodeBase, ensure_default_params_file, run_node
+from .node import PepperYoloNodeBase, ensure_default_params_file
 
 DEFAULT_TENSORBOARD_LOG_DIR = (
     Path(__file__).resolve().parents[1] / 'runs' / 'pepper_yolo'
@@ -54,13 +54,17 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
             'log_detailed_epoch_metrics'
         )
 
-        self.optimizer = torch.optim.Adam(
+        self.optimizer = torch.optim.SGD(
             self.model.parameters(),
             lr=float(learning_rate),
+            momentum=0.937,
+            nesterov=True,
         )
         self.loss_fn = PepperYoloLoss(
-            num_classes=self.model.head.cls_heads[0].out_channels,
-            num_keypoints=self.model.head.kpt_heads[0].out_channels // 3,
+            num_classes=self.model.head.num_classes,
+            num_keypoints=self.model.head.num_keypoints,
+            reg_max=self.model.head.reg_max,
+            input_size=self.input_size,
         ).to(self.device)
         self.model.train()
         self.load_weights(required=False)
@@ -100,7 +104,8 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
 
         self.get_logger().info(
             'Pepper-YOLO train node ready. '
-            f'learning_rate={learning_rate}, input_size={self.input_size}, '
+            f'optimizer=SGD(momentum=0.937), learning_rate={learning_rate}, '
+            f'input_size={self.input_size}, '
             f'train_samples={len(dataset)}, test_samples={len(test_dataset)}.'
         )
         if self.writer is not None:
@@ -154,6 +159,7 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
             epoch_metrics = {
                 'loss': 0.0,
                 'box_loss': 0.0,
+                'dfl_loss': 0.0,
                 'class_loss': 0.0,
                 'keypoint_loss': 0.0,
                 'visibility_loss': 0.0,
@@ -172,6 +178,7 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
                 progress_bar.set_postfix(
                     loss=f'{loss.item():.4f}',
                     box=f'{metrics["box_loss"]:.4f}',
+                    dfl=f'{metrics["dfl_loss"]:.4f}',
                     cls=f'{metrics["class_loss"]:.4f}',
                     kpt=f'{metrics["keypoint_loss"]:.4f}',
                     vis=f'{metrics["visibility_loss"]:.4f}',
@@ -192,11 +199,13 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
                 f'Epoch {epoch_index}/{max_epochs} finished. '
                 f'train_loss={averaged_metrics["loss"]:.6f}, '
                 f'train_box={averaged_metrics["box_loss"]:.6f}, '
+                f'train_dfl={averaged_metrics["dfl_loss"]:.6f}, '
                 f'train_cls={averaged_metrics["class_loss"]:.6f}, '
                 f'train_kpt={averaged_metrics["keypoint_loss"]:.6f}, '
                 f'train_vis={averaged_metrics["visibility_loss"]:.6f}, '
                 f'test_loss={test_metrics["loss"]:.6f}, '
                 f'test_box={test_metrics["box_loss"]:.6f}, '
+                f'test_dfl={test_metrics["dfl_loss"]:.6f}, '
                 f'test_cls={test_metrics["class_loss"]:.6f}, '
                 f'test_kpt={test_metrics["keypoint_loss"]:.6f}, '
                 f'test_vis={test_metrics["visibility_loss"]:.6f}'
@@ -217,6 +226,7 @@ class PepperYoloTrainNode(PepperYoloNodeBase):
         totals = {
             'loss': 0.0,
             'box_loss': 0.0,
+            'dfl_loss': 0.0,
             'class_loss': 0.0,
             'keypoint_loss': 0.0,
             'visibility_loss': 0.0,

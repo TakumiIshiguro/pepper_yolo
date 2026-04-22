@@ -6,27 +6,36 @@ pepper_yolo_train_node:
     test_images_subdir: images/val
     test_labels_subdir: labels/val
     weights_path: ''
-    # weights_path: /home/takumi/ros2_ws/src/pepper_yolo/checkpoints/model.pt
+    # weights_path: /home/takumi/ros2_ws/src/pepper_yolo/model/model.pt
     checkpoint_path: /home/takumi/ros2_ws/src/pepper_yolo/model/model.pt
-    learning_rate: 0.001
+    learning_rate: 0.01
     batch_size: 8
-    max_epochs: 50
-    tensorboard_log_dir: /home/takumi/ros2_ws/src/pepper_yolo/runs/
+    max_epochs: 150
+    tensorboard_log_dir: /home/takumi/ros2_ws/src/pepper_yolo/runs/pepper_yolo
     log_step_metrics: false
-    log_detailed_epoch_metrics: false
+    log_detailed_epoch_metrics: true
 
 pepper_yolo_test_node:
   ros__parameters:
-    image_topic: /image_raw
+    image_topic: /camera/camera/color/image_raw
     weights_path: /home/takumi/ros2_ws/src/pepper_yolo/model/model.pt
-    score_threshold: 0.5
+    score_threshold: 0.2
     max_detections: 10
     window_name: pepper_yolo_test
 
+pepper_yolo_dataset_test_node:
+  ros__parameters:
+    dataset_root: /home/takumi/pepper_dataset
+    images_subdir: images/val
+    output_subdir: predictions/test
+    weights_path: /home/takumi/ros2_ws/src/pepper_yolo/model/model.pt
+    score_threshold: 0.5
+    max_detections: 10
+
 pepper_yolo_node:
   ros__parameters:
-    image_topic: /image_raw
-    weights_path: /home/takumi/ros2_ws/src/pepper_yolo/checkpoints/model.pt
-    score_threshold: 0.5
+    image_topic: /camera/camera/color/image_raw
+    weights_path: /home/takumi/ros2_ws/src/pepper_yolo/model/model.pt
+    score_threshold: 0.2
     max_detections: 10
     window_name: pepper_yolo_test

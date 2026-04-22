@@ -10,7 +10,6 @@ import cv2
 import numpy as np
 import rclpy
 import torch
-import torch.nn.functional as functional
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from rcl_interfaces.msg import ParameterType
 from rclpy.node import Node
@@ -18,8 +17,8 @@ from rclpy.parameter import Parameter
 from sensor_msgs.msg import Image
 
 from .network import PepperYOLO, create_pepper_yolo
+from .preprocess import MODEL_INPUT_SIZE, PepperPreprocessConfig, preprocess_rgb_image
 
-MODEL_INPUT_SIZE = 640
 MODEL_NUM_CLASSES = 1
 MODEL_NUM_KEYPOINTS = 3
 
@@ -35,11 +34,14 @@ class PepperYoloNodeBase(Node):
         self.input_size = MODEL_INPUT_SIZE
         self.num_classes = MODEL_NUM_CLASSES
         self.num_keypoints = MODEL_NUM_KEYPOINTS
+        self.reg_max = 16
+        self.preprocess_config = PepperPreprocessConfig()
         self.device = self.resolve_device()
         self.model: PepperYOLO = create_pepper_yolo(
             num_classes=self.num_classes,
             num_keypoints=self.num_keypoints,
         ).to(self.device)
+        self.reg_max = self.model.head.reg_max
         self.weights_path = self.optional_string_parameter('weights_path')
         self.get_logger().info(f'Using device: {self.device}.')
 
@@ -114,14 +116,12 @@ class PepperYoloNodeBase(Node):
 
     def rgb_image_to_tensor(self, image: np.ndarray) -> torch.Tensor:
         """Convert an RGB numpy image into a normalized NCHW tensor."""
+        image, _, _ = preprocess_rgb_image(
+            image,
+            self.preprocess_config,
+        )
         tensor = torch.from_numpy(image.copy()).permute(2, 0, 1).float() / 255.0
         tensor = tensor.unsqueeze(0)
-        tensor = functional.interpolate(
-            tensor,
-            size=(self.input_size, self.input_size),
-            mode='bilinear',
-            align_corners=False,
-        )
         return tensor.to(self.device)
 
     def image_to_numpy(self, msg: Image) -> np.ndarray:
@@ -213,39 +213,111 @@ class PepperYoloNodeBase(Node):
     ) -> List[dict]:
         """Extract a small set of high-confidence detections."""
         detections = []
-        for scale_index, prediction in enumerate(predictions):
+        for prediction in predictions:
             class_scores = torch.sigmoid(prediction['class'][0])
-            box_values = torch.sigmoid(prediction['box'][0])
-            keypoints = prediction['keypoints'][0].view(
-                self.model.head.kpt_heads[scale_index].out_channels // 3,
-                3,
-                prediction['class'].shape[2],
-                prediction['class'].shape[3],
-            )
-            keypoints = torch.sigmoid(keypoints)
+            box_values = self.decode_box_tensor(prediction['box'])[0]
+            keypoints = self.decode_keypoint_tensor(prediction['keypoints'])[0]
 
+            class_scores = class_scores.permute(1, 2, 0)
+            box_values = box_values.permute(1, 2, 0)
+            keypoints = keypoints.permute(2, 3, 0, 1)
             flat_scores = class_scores.reshape(-1)
-            top_count = min(int(max_detections), flat_scores.numel())
+            top_count = min(int(max_detections) * 10, flat_scores.numel())
             top_scores, top_indices = torch.topk(flat_scores, k=top_count)
 
-            height = prediction['class'].shape[2]
-            width = prediction['class'].shape[3]
+            height = class_scores.shape[0]
+            width = class_scores.shape[1]
+            class_count = class_scores.shape[2]
             for score, flat_index in zip(top_scores.tolist(), top_indices.tolist()):
                 if score < score_threshold:
                     continue
-                cell_index = flat_index % (height * width)
+                cell_index = flat_index // class_count
                 y_index = cell_index // width
                 x_index = cell_index % width
                 detections.append(
                     {
                         'score': score,
-                        'box': box_values[:, y_index, x_index].cpu().tolist(),
-                        'keypoints': keypoints[:, :, y_index, x_index].cpu().tolist(),
+                        'box': box_values[y_index, x_index].cpu().tolist(),
+                        'keypoints': keypoints[y_index, x_index].cpu().tolist(),
                     }
                 )
 
-        detections.sort(key=lambda item: item['score'], reverse=True)
+        detections = self.non_max_suppression(detections, iou_threshold=0.5)
         return detections[: int(max_detections)]
+
+    def decode_box_tensor(self, raw_box: torch.Tensor) -> torch.Tensor:
+        """Decode YOLOv8-style DFL box predictions into normalized xywh boxes."""
+        batch_size, _, height, width = raw_box.shape
+        device = raw_box.device
+        stride = self.input_size / float(width)
+        anchor_points, _ = self.make_anchor_points(height, width, stride, device, raw_box.dtype)
+        distribution = raw_box.view(batch_size, 4, self.reg_max, height, width)
+        distribution = distribution.permute(0, 3, 4, 1, 2).reshape(batch_size, height * width, 4, self.reg_max)
+        probabilities = distribution.softmax(dim=-1)
+        bins = torch.arange(self.reg_max, device=device, dtype=raw_box.dtype)
+        distances = (probabilities * bins).sum(dim=-1) * stride
+
+        left = anchor_points[:, 0].view(1, -1) - distances[:, :, 0]
+        top = anchor_points[:, 1].view(1, -1) - distances[:, :, 1]
+        right = anchor_points[:, 0].view(1, -1) + distances[:, :, 2]
+        bottom = anchor_points[:, 1].view(1, -1) + distances[:, :, 3]
+        xyxy = torch.stack((left, top, right, bottom), dim=-1).clamp(0.0, float(self.input_size))
+        xywh = xyxy_to_xywh(xyxy / float(self.input_size))
+        return xywh.view(batch_size, height, width, 4).permute(0, 3, 1, 2)
+
+    def decode_keypoint_tensor(self, raw_keypoints: torch.Tensor) -> torch.Tensor:
+        """Decode YOLOv8-style keypoint offsets into normalized coordinates."""
+        batch_size, _, height, width = raw_keypoints.shape
+        device = raw_keypoints.device
+        stride = self.input_size / float(width)
+        _, anchor_points_cell = self.make_anchor_points(height, width, stride, device, raw_keypoints.dtype)
+        keypoints = raw_keypoints.view(batch_size, self.num_keypoints, 3, height, width)
+        keypoints = keypoints.permute(0, 3, 4, 1, 2).reshape(batch_size, height * width, self.num_keypoints, 3)
+        xy = (
+            keypoints[..., :2] * 2.0
+            + anchor_points_cell.view(1, height * width, 1, 2)
+            - 0.5
+        ) * stride
+        visibility = torch.sigmoid(keypoints[..., 2:3])
+        decoded = torch.cat((xy / float(self.input_size), visibility), dim=-1).clamp(0.0, 1.0)
+        return decoded.view(batch_size, height, width, self.num_keypoints, 3).permute(0, 3, 4, 1, 2)
+
+    def make_anchor_points(
+        self,
+        height: int,
+        width: int,
+        stride: float,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Create pixel-space and grid-space anchor points for one feature map."""
+        grid_y, grid_x = torch.meshgrid(
+            torch.arange(height, device=device, dtype=dtype),
+            torch.arange(width, device=device, dtype=dtype),
+            indexing='ij',
+        )
+        anchor_points_cell = torch.stack((grid_x + 0.5, grid_y + 0.5), dim=-1).view(-1, 2)
+        anchor_points = anchor_points_cell * stride
+        return anchor_points, anchor_points_cell
+
+    def non_max_suppression(
+        self,
+        detections: List[dict],
+        iou_threshold: float,
+    ) -> List[dict]:
+        """Apply a simple class-agnostic NMS to decoded detections."""
+        kept = []
+        for detection in sorted(detections, key=lambda item: item['score'], reverse=True):
+            current_box = xywh_list_to_xyxy_tensor(detection['box'])
+            should_keep = True
+            for kept_detection in kept:
+                kept_box = xywh_list_to_xyxy_tensor(kept_detection['box'])
+                if single_box_iou(current_box, kept_box) > iou_threshold:
+                    should_keep = False
+                    break
+            if should_keep:
+                kept.append(detection)
+        return kept
 
     def prediction_shapes(self, predictions: List[Dict[str, torch.Tensor]]) -> str:
         """Summarize head output tensor shapes for logging."""
@@ -303,3 +375,36 @@ def default_params_file() -> Path:
     raise FileNotFoundError(
         'pepper_yolo config/param.yaml was not found in install space or source tree.'
     )
+
+
+def xyxy_to_xywh(boxes: torch.Tensor) -> torch.Tensor:
+    """Convert xyxy boxes to xywh format."""
+    center = (boxes[..., :2] + boxes[..., 2:]) * 0.5
+    size = boxes[..., 2:] - boxes[..., :2]
+    return torch.cat((center, size), dim=-1)
+
+
+def xywh_list_to_xyxy_tensor(box: List[float]) -> torch.Tensor:
+    """Convert one xywh list to a tensor in xyxy format."""
+    cx, cy, width, height = box
+    return torch.tensor(
+        [
+            cx - width * 0.5,
+            cy - height * 0.5,
+            cx + width * 0.5,
+            cy + height * 0.5,
+        ],
+        dtype=torch.float32,
+    )
+
+
+def single_box_iou(box_a: torch.Tensor, box_b: torch.Tensor) -> float:
+    """Compute IoU between two xyxy boxes."""
+    top_left = torch.maximum(box_a[:2], box_b[:2])
+    bottom_right = torch.minimum(box_a[2:], box_b[2:])
+    inter_wh = (bottom_right - top_left).clamp(min=0.0)
+    inter_area = float(inter_wh[0] * inter_wh[1])
+    area_a = float((box_a[2] - box_a[0]).clamp(min=0.0) * (box_a[3] - box_a[1]).clamp(min=0.0))
+    area_b = float((box_b[2] - box_b[0]).clamp(min=0.0) * (box_b[3] - box_b[1]).clamp(min=0.0))
+    union = area_a + area_b - inter_area + 1e-7
+    return inter_area / union
